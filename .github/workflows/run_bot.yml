@@ -1,0 +1,38 @@
+name: Crypto News Bot
+
+on:
+  schedule:
+    # 5 مرات فالنهار (08:00 - 12:00 - 16:00 - 20:00 - 00:00 بتوقيت المغرب)
+    - cron: '0 7,11,15,19,23 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run bot
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python bot.py
+
+      - name: Save sent news history
+        run: |
+          git config user.name "Crypto Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add sent_news.json || true
+          git diff --staged --quiet || (git commit -m "Update sent news" && git push)
