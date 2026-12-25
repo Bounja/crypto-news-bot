@@ -23,7 +23,6 @@ COINS = {
     "ROSE": '"Oasis Network" OR "ROSE token" OR "ROSE crypto"',
 }
 
-# قنوات Telegram العمومية الرسمية (تُقرأ عبر t.me/s/<channel>)
 TELEGRAM_CHANNELS = {
     "BINANCE": "binance_announcements",
     "PHA": "phalanetwork",
@@ -43,11 +42,11 @@ IMPORTANT_KEYWORDS = [
 
 BINANCE_SYMBOLS = ["PHAUSDT", "NILUSDT", "RLCUSDT", "ROSEUSDT", "FHEUSDT"]
 
-# إعدادات رادار شمعة 15 دقيقة (لقط السيولة المفاجئة)
-VOL_MULTIPLIER = 3.5        # تنبيه إيلا ضرب فوليوم 15 دقيقة أكثر من 3.5x المعدل العادي
-MIN_15M_VOL_USDT = 15_000   # أقل سيولة فـ 15 دقيقة باش ما يصدّعكش بتداولات صغار
-CANDLE_MOVE_PCT = 3.0       # أو إيلا تحرك السعر بـ +3% أو -3% فـ 15 دقيقة وحدة
-COOLDOWN_MINUTES = 60       # مدة الانتظار قبل ما يعاود ينبّهك على نفس العملة
+VOL_MULTIPLIER = 3.5
+MIN_15M_VOL_USDT = 15_000
+CANDLE_MOVE_PCT = 3.0
+COOLDOWN_MINUTES = 60
+TG_MAX_AGE_HOURS = 48
 
 
 def load_state():
@@ -122,9 +121,26 @@ def fetch_news(sent_links):
     return alerts
 
 
+def parse_tg_datetime(block):
+    m = re.search(r'<time[^>]*datetime="([^"]+)"', block)
+    if not m:
+        return None
+    raw = m.group(1).strip()
+    try:
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
 def fetch_telegram_channels(sent_links):
     alerts = []
     headers = {"User-Agent": "Mozilla/5.0"}
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=TG_MAX_AGE_HOURS)
     coin_tokens = ["pha", "phala", "fhe", "mind network", "rlc", "iexec", "nil", "nillion", "rose", "oasis"]
 
     for tag, channel in TELEGRAM_CHANNELS.items():
@@ -137,21 +153,32 @@ def fetch_telegram_channels(sent_links):
             print(f"Error fetching Telegram channel {channel}: {e}")
             continue
 
-        posts = re.findall(
-            r'data-post="([^"]+)"[\s\S]*?<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)</div>',
+        blocks = re.findall(
+            r'(<div class="tgme_widget_message_wrap[\s\S]*?)(?=<div class="tgme_widget_message_wrap|$)',
             html_text,
         )
+        if not blocks:
+            print(f"No message blocks found for {channel}")
+            continue
 
-        for post_id, raw_msg in posts[-8:]:
-            link = f"https://t.me/{post_id}"
+        for block in blocks[-8:]:
+            post_m = re.search(r'data-post="([^"]+)"', block)
+            msg_m = re.search(r'<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)</div>', block)
+            if not post_m or not msg_m:
+                continue
+
+            post_dt = parse_tg_datetime(block)
+            if post_dt is None or post_dt < cutoff:
+                continue
+
+            link = f"https://t.me/{post_m.group(1)}"
             if link in sent_links:
                 continue
 
-            clean_text = re.sub(r"<br\s*/?>", " ", raw_msg)
+            clean_text = re.sub(r"<br\s*/?>", " ", msg_m.group(1))
             clean_text = re.sub(r"<[^>]+>", " ", clean_text)
             clean_text = html.unescape(clean_text)
             clean_text = re.sub(r"\s+", " ", clean_text).strip()
-
             if not clean_text:
                 continue
 
@@ -182,6 +209,7 @@ def check_volume_radar(last_spike):
                 timeout=10,
             )
             if r.status_code != 200:
+                print(f"Kline status {r.status_code} for {sym}")
                 continue
             klines = r.json()
             if not isinstance(klines, list) or len(klines) < 5:
