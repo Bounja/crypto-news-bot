@@ -1,6 +1,7 @@
 import html
 import json
 import os
+import time
 import urllib.parse
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -11,10 +12,7 @@ TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 IS_MANUAL_TEST = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
 
-# إيلا بغيتي تقرير 5 مرات فالنهار حتى يلا ما كاينش خبر جديد، بدّل False لـ True
-SEND_EVEN_IF_EMPTY = False
-
-HISTORY_FILE = "sent_news.json"
+STATE_FILE = "sent_news.json"
 
 COINS = {
     "PHA": '"Phala Network" OR "PHA token" OR "PHA crypto"',
@@ -29,27 +27,39 @@ IMPORTANT_KEYWORDS = [
     "mainnet", "launch", "partnership", "partner", "unlock", "burn", "staking",
     "payment", "upgrade", "integration", "airdrop", "roadmap", "fund", "raise",
     "hack", "exploit", "quantum", "privana", "redpill", "nox", "covenants",
-    "surge", "rally", "spike", "breakout", "announcement", "ai agent"
+    "surge", "rally", "spike", "breakout", "announcement", "ai agent", "pump", "whale"
 ]
 
-BINANCE_SYMBOLS = ["PHAUSDT", "NILUSDT", "RLCUSDT", "ROSEUSDT"]
-VOLUME_ALERT_USDT = 1_500_000   # تنبيه إيلا فاتت سيولة Spot 1.5 مليون دولار
-PRICE_CHANGE_ALERT = 6.0        # تنبيه إيلا تحرك السعر بـ +6% أو -6%
+BINANCE_SYMBOLS = ["PHAUSDT", "NILUSDT", "RLCUSDT", "ROSEUSDT", "FHEUSDT"]
+
+# إعدادات رادار شمعة 15 دقيقة (لقط السيولة المفاجئة)
+VOL_MULTIPLIER = 3.5        # تنبيه إيلا ضرب فوليوم 15 دقيقة أكثر من 3.5x المعدل العادي
+MIN_15M_VOL_USDT = 15_000   # أقل سيولة فـ 15 دقيقة باش ما يصدّعكش بتداولات صغار
+CANDLE_MOVE_PCT = 3.0       # أو إيلا تحرك السعر بـ +3% أو -3% فـ 15 دقيقة وحدة
+COOLDOWN_MINUTES = 60       # مدة الانتظار قبل ما يعاود ينبّهك على نفس العملة
 
 
-def load_history():
-    if os.path.exists(HISTORY_FILE):
+def load_state():
+    if os.path.exists(STATE_FILE):
         try:
-            with open(HISTORY_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                return {"sent_news": data, "last_spike": {}}
+            if isinstance(data, dict):
+                return {
+                    "sent_news": data.get("sent_news", []),
+                    "last_spike": data.get("last_spike", {}),
+                }
         except Exception:
-            return []
-    return []
+            pass
+    return {"sent_news": [], "last_spike": {}}
 
 
-def save_history(items):
-    with open(HISTORY_FILE, "w", encoding="utf-8") as f:
-        json.dump(items[-200:], f, ensure_ascii=False, indent=2)
+def save_state(state):
+    state["sent_news"] = state["sent_news"][-250:]
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
 
 
 def is_important(title):
@@ -59,13 +69,14 @@ def is_important(title):
 
 def fetch_news(sent_links):
     alerts = []
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=36)
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=12)
     headers = {"User-Agent": "Mozilla/5.0"}
 
     for coin, query in COINS.items():
+        full_q = f"({query}) when:1d"
         url = (
             "https://news.google.com/rss/search?"
-            f"q={urllib.parse.quote(query)}&hl=en-US&gl=US&ceid=US:en"
+            f"q={urllib.parse.quote(full_q)}&hl=en-US&gl=US&ceid=US:en"
         )
         try:
             resp = requests.get(url, headers=headers, timeout=15)
@@ -100,31 +111,63 @@ def fetch_news(sent_links):
     return alerts
 
 
-def check_binance_spikes():
+def check_volume_radar(last_spike):
     spikes = []
     summary = []
+    now_ts = time.time()
 
     for sym in BINANCE_SYMBOLS:
         coin = sym.replace("USDT", "")
         try:
             r = requests.get(
-                f"https://data-api.binance.vision/api/v3/ticker/24hr?symbol={sym}",
+                f"https://data-api.binance.vision/api/v3/klines?symbol={sym}&interval=15m&limit=21",
                 timeout=10,
             )
-            r.raise_for_status()
-            data = r.json()
-            price = float(data["lastPrice"])
-            change = float(data["priceChangePercent"])
-            vol = float(data["quoteVolume"])
+            if r.status_code != 200:
+                continue
+            klines = r.json()
+            if not isinstance(klines, list) or len(klines) < 5:
+                continue
 
-            line = f"• <b>{coin}</b>: <code>${price:g}</code> ({change:+.2f}%) | Vol: ${vol:,.0f}"
-            summary.append(line)
+            hist_vols = [float(k[7]) for k in klines[:-2]]
+            avg_vol = sum(hist_vols) / len(hist_vols) if hist_vols else 0.0
 
-            if abs(change) >= PRICE_CHANGE_ALERT or vol >= VOLUME_ALERT_USDT:
-                tag = "🚀" if change > 0 else "🔻"
-                spikes.append(f"{tag} {line}")
+            curr = klines[-1]
+            prev = klines[-2]
+
+            curr_open, curr_close, curr_vol = float(curr[1]), float(curr[4]), float(curr[7])
+            prev_open, prev_close, prev_vol = float(prev[1]), float(prev[4]), float(prev[7])
+
+            curr_chg = ((curr_close - curr_open) / curr_open * 100) if curr_open > 0 else 0.0
+            prev_chg = ((prev_close - prev_open) / prev_open * 100) if prev_open > 0 else 0.0
+
+            curr_ratio = (curr_vol / avg_vol) if avg_vol > 0 else 0.0
+            prev_ratio = (prev_vol / avg_vol) if avg_vol > 0 else 0.0
+
+            if curr_ratio >= prev_ratio:
+                price, chg, vol, ratio, label = curr_close, curr_chg, curr_vol, curr_ratio, "شمعة 15د الحالية"
+            else:
+                price, chg, vol, ratio, label = prev_close, prev_chg, prev_vol, prev_ratio, "آخر شمعة 15د"
+
+            summary.append(
+                f"• <b>{coin}</b>: <code>${price:g}</code> | 15m: {chg:+.2f}% | Vol: ${vol:,.0f} ({ratio:.1f}x)"
+            )
+
+            vol_triggered = (vol >= MIN_15M_VOL_USDT and ratio >= VOL_MULTIPLIER)
+            price_triggered = (abs(chg) >= CANDLE_MOVE_PCT and vol >= 10_000)
+
+            if vol_triggered or price_triggered:
+                prev_alert_ts = last_spike.get(coin, 0)
+                if (now_ts - prev_alert_ts) >= COOLDOWN_MINUTES * 60:
+                    tag = "🚀" if chg >= 0 else "🔻"
+                    spikes.append(
+                        f"{tag} <b>{coin}</b> ({label})\n"
+                        f"   السعر: <code>${price:g}</code> ({chg:+.2f}%)\n"
+                        f"   السيولة: <b>${vol:,.0f}</b> (<b>{ratio:.1f}x</b> المعدل العادي)"
+                    )
+                    last_spike[coin] = now_ts
         except Exception as e:
-            print(f"Error fetching Binance ticker for {sym}: {e}")
+            print(f"Error fetching klines for {sym}: {e}")
 
     return spikes, summary
 
@@ -142,34 +185,32 @@ def send_telegram(text):
 
 
 def main():
-    sent_links = load_history()
-    news_alerts = fetch_news(sent_links)
-    spikes, summary = check_binance_spikes()
+    state = load_state()
+    news_alerts = fetch_news(state["sent_news"])
+    spikes, summary = check_volume_radar(state["last_spike"])
 
     parts = []
 
+    if spikes:
+        parts.append("⚡ <b>انفجار سيولة / حركة مفاجئة (Binance 15m):</b>\n" + "\n\n".join(spikes))
+
     if news_alerts:
-        lines = ["🚨 <b>أخبار مهمة تحرك السوق:</b>"]
-        for n in news_alerts[:10]:
+        lines = ["🚨 <b>خبر عاجل مهم:</b>"]
+        for n in news_alerts[:8]:
             safe_title = html.escape(n["title"])
             safe_link = html.escape(n["link"], quote=True)
             lines.append(f'• <b>[{n["coin"]}]</b> <a href="{safe_link}">{safe_title}</a>')
         parts.append("\n".join(lines))
 
-    if spikes:
-        parts.append("⚡ <b>حركة قوية أو دخول سيولة (Binance Spot):</b>\n" + "\n".join(spikes))
-
-    if IS_MANUAL_TEST or (SEND_EVEN_IF_EMPTY and not parts):
-        header = "✅ <b>البوت خدام مزيان!</b>\n" if IS_MANUAL_TEST else "📊 <b>تقرير دوري (السوق هادئ):</b>\n"
+    if IS_MANUAL_TEST:
         if not parts:
-            parts.append(header + "ما كاين حتى خبر تقيل جديد دابا.")
+            parts.append("✅ <b>الرادار السريع خدام مزيان!</b>\nما كاينة حتى حركة مفاجئة أو خبر عاجل فهاد اللحظة.")
         if summary:
-            parts.append("📈 <b>الحالة دابا فـ Binance Spot:</b>\n" + "\n".join(summary))
+            parts.append("📡 <b>قراءة شمعة 15 دقيقة دابا:</b>\n" + "\n".join(summary))
 
     if parts:
         send_telegram("\n\n".join(parts))
-
-    save_history(sent_links)
+        save_state(state)
 
 
 if __name__ == "__main__":
