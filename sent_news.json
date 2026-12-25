@@ -1,12 +1,9 @@
-{
-  "sent_news": [
-    "https://t.me/binance_announcements/9268",
-    "https://t.me/mindnetwork_announcements/338",
-    "https://t.me/mindnetwork_announcements/339",
-    "https://t.me/mindnetwork_announcements/340",
-    "https://t.me/mindnetwork_announcements/341",
-    "https://t.me/mindnetwork_announcements/344",
-    "https://t.me/mindnetwork_announcements/345"
-  ],
-  "last_spike": {}
-}
+[
+  "sent_news",
+  "last_spike",
+  "https://news.google.com/rss/articles/CBMi3wFBVV95cUxNSElmYkVRODEwWjJfX0NETXFIVWcxZXcwT25qeHJVWEI3aEVjLU9oRm5IWDJNdHB4akxGeUM0UUw5dlcwNlFNbHBEbDFwZmZnVmRVNkZwMHdmQmNHSE42RVZUNjhaMTBRZVB3WmFONjJfX3pxU29wQUp0RWd4Y2paakYtMHQ1S3pXXzJGbGE0UmROVkNFUVU5cFB1aXVJNEFBMUcxN2NzRmU4NlJFNUdMald0ZFpKc1pDMnJic0dRc3BSVnQ4dWpiRnpubUw5VkhET1dOcGRWdEpxYXhBaHVz?oc=5",
+  "https://news.google.com/rss/articles/CBMickFVX3lxTE1qMW1qUzUyem9ZMXJuMWtFeEs0V05IdVJBcU1VVTdMTGYwcTFkZnFtS1BxR2VSMlhlczlBRXlfSS1tSHlmLXFGME13UWJwYXFPWTREX1ZTWHlHek9pNHczLWVtQWVFNEFGQ194dlozOFFhQQ?oc=5",
+  "https://news.google.com/rss/articles/CBMiZkFVX3lxTFBNNndpeGl1SVc1dGdfcG50aUNwVUdFRk5MUDQ2dl96S0dnQkpSWnJEMmNKQldWYmNzZUN3STM2QnJOamtNNGZ1Q3ZaaW5Ub2x0b09rZ2prSS1XMUoyUU1GYlExRENZQQ?oc=5",
+  "https://news.google.com/rss/articles/CBMipAFBVV95cUxQYjJCUUNiWFlWZkFXRXBobzFUYTBYREtVYVRQdklmUFhGdUFhZGdVZHJ5M1kwUWJLbHNxWmRIa3JWd0tQZEFveG1WQUtMT0lIa01FdnlUcllmRnlKUWhvbW94NUQ3a0R6cWxWNVNPZjNjcWMwU2VMMXJjVUNIbDBobjNGWHJWVG4yZlJuaFlFMW5IWFhqOEJqaThlTWFkVTJVTllVSQ?oc=5",
+  "https://news.google.com/rss/articles/CBMidEFVX3lxTE5GVndKcVJrcm9wVWRiWUFkYXhPbk1iNERva0d2M1hXZ20wcjA1RHdKdUIwd0RQaEtjb2tkMlFFS25HUFVkM0ZnSGRHU2Q1RTBFNGp3VzVvaU13bW1RWEl6RFhyMmkzTHRWZGtsZjl6RHFmRnBu?oc=5"
+]
