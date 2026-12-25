@@ -15,13 +15,22 @@ from email.utils import parsedate_to_datetime
 # ==========================================
 
 HISTORY_FILE = "sent_news.json"
-MAX_NEWS_PER_RUN = 5          # أقصى عدد أخبار فـ كل تشغيل باش ما يبلوكيكش تلغرام
-NEWS_MAX_AGE_HOURS = 24       # يجيب غير أخبار آخر 24 ساعة وما يعاودش يصيفط اللي دازو
+MAX_NEWS_PER_RUN = 5
+NEWS_MAX_AGE_HOURS = 24
 
-# إيلا بغيتي يوصلك تقرير الأسعار كل 5 دقايق ديما حتى بلا أخبار، بدّل False لـ True
-SEND_PRICE_SUMMARY_ALWAYS = False
+# True = ما يصيفطش أخبار العملة إلا إيلا كان فيها تحرّك فوليوم أو سعر دابا
+# False = يصيفط الأخبار ديما ومعاها حالة الفوليوم
+ONLY_NEWS_WITH_VOLUME = True
 
-# جميع العملات المراقبة
+# شروط "تحرّك الفوليوم" باش يتصيفط الخبر
+NEWS_MIN_VOLUME_RATIO = 1.5     # الفوليوم يكون على الأقل 1.5x المعدل
+NEWS_MIN_PRICE_MOVE = 0.7       # أو السعر تحرك بـ 0.7% على الأقل فـ 5 دقايق
+
+# شروط "تنبيه الفوليوم المباشر 🔥" (حتى بلا خبر)
+VOLUME_SPIKE_MULTIPLIER = 1.8   # تنبيه مباشر إيلا الفوليوم وصل 1.8x المعدل
+PRICE_MOVE_PERCENT = 0.8        # أو السعر تحرك بـ 0.8% أو كثر فـ 5 دقايق
+
+# العملات الـ 7 المراقبة
 COINS = {
     "STRK": {"pair": "STRKUSDT", "queries": ["STRK", "Starknet", "StarkWare"]},
     "PHA":  {"pair": "PHAUSDT",  "queries": ["PHA", "Phala Network", "Phala"]},
@@ -48,7 +57,6 @@ RSS_FEEDS = {
     "CryptoSlate": "https://cryptoslate.com/feed/",
 }
 
-# كلمات الأخبار الكبيرة
 BIG_NEWS_KEYWORDS = [
     "listing", "listed", "binance", "coinbase", "upbit", "okx", "bybit",
     "partnership", "partner", "collaboration", "integration",
@@ -58,17 +66,12 @@ BIG_NEWS_KEYWORDS = [
     "ai", "quantum", "إدراج", "شراكة", "تحديث", "حرق", "عاجل", "بينانس"
 ]
 
-# كلمات الأحداث القريبة
 EVENT_KEYWORDS = [
     "unlock", "token unlock", "upcoming", "scheduled", "roadmap",
     "snapshot", "tomorrow", "next week", "conference", "summit",
     "vote", "governance", "proposal", "halving", "will list",
     "set to launch", "launching on", "upgrade on", "حدث", "قريب", "فتح قفل"
 ]
-
-# إعدادات تنبيهات الفوليوم والسعر (شمعة 5 دقائق)
-VOLUME_SPIKE_MULTIPLIER = 2.5   # تنبيه إيلا الفوليوم ضرب فـ 2.5 مرة مقارنة بالمعدل
-PRICE_MOVE_PERCENT = 1.5        # تنبيه إيلا السعر تحرك بـ 1.5% أو كثر فـ 5 دقايق
 
 # ==========================================
 # 2. الربط مع تلغرام وملف الأرشيف
@@ -88,6 +91,10 @@ CHAT_ID = (
 ).strip().lstrip("#")
 
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+
+
+def fmt_price(p):
+    return f"${p:.4f}" if p >= 1 else f"${p:.5f}"
 
 
 def load_history():
@@ -146,7 +153,6 @@ def send_telegram(text):
 
 def has_keyword(text, keywords, smart_case=False):
     for kw in keywords:
-        # الرموز المختصرة بحال ROSE و NIL كتتطابق غير بحروف كبيرة باش ما يتغالطش مع الكلمات الإنجليزية العادية
         flags = 0 if (smart_case and kw.isupper()) else re.IGNORECASE
         if re.search(r"(?<!\w)" + re.escape(kw) + r"(?!\w)", text, flags):
             return True
@@ -170,19 +176,105 @@ def classify_news(text):
 
 
 # ==========================================
-# 3. جلب الأخبار (Google News + RSS + تلغرام)
+# 3. فحص السعر والفوليوم أولاً (Binance + MEXC)
 # ==========================================
 
-def check_google_news(cutoff_time, seen_set):
-    alerts = []
+def fetch_klines(pair):
+    sources = [
+        ("Binance", f"https://data-api.binance.vision/api/v3/klines?symbol={pair}&interval=5m&limit=13"),
+        ("MEXC", f"https://api.mexc.com/api/v3/klines?symbol={pair}&interval=5m&limit=13"),
+        ("Binance Futures", f"https://fapi.binance.com/fapi/v1/klines?symbol={pair}&interval=5m&limit=13"),
+    ]
+    for exchange_name, url in sources:
+        try:
+            data = json.loads(fetch_url(url))
+            if isinstance(data, list) and len(data) >= 5:
+                return exchange_name, data
+        except Exception:
+            continue
+    return None, None
+
+
+def fetch_market_data():
+    market = {}
     for symbol, cfg in COINS.items():
+        pair = cfg["pair"]
+        exchange_name, klines = fetch_klines(pair)
+        if not klines:
+            print(f"[NO DATA] {symbol} ({pair})")
+            continue
+
+        try:
+            prev_candles = klines[:-2]
+            avg_vol = sum(float(k[7]) for k in prev_candles) / len(prev_candles)
+
+            closed = klines[-2]
+            live = klines[-1]
+
+            c_open, c_close, c_vol = float(closed[1]), float(closed[4]), float(closed[7])
+            l_open, l_close, l_vol = float(live[1]), float(live[4]), float(live[7])
+
+            c_chg = ((c_close - c_open) / c_open * 100) if c_open > 0 else 0.0
+            l_chg = ((l_close - l_open) / l_open * 100) if l_open > 0 else 0.0
+
+            c_ratio = (c_vol / avg_vol) if avg_vol > 0 else 0.0
+            l_ratio = (l_vol / avg_vol) if avg_vol > 0 else 0.0
+
+            # إيلا الشمعة الحالية بدات كتنفجر دابا، ناخدو الأرقام ديالها نيشان
+            if l_ratio >= VOLUME_SPIKE_MULTIPLIER or abs(l_chg) >= PRICE_MOVE_PERCENT:
+                candle_time = live[0]
+                active_vol = l_vol
+                active_ratio = l_ratio
+                active_chg = l_chg
+            else:
+                candle_time = closed[0]
+                active_vol = c_vol
+                active_ratio = c_ratio
+                active_chg = c_chg
+
+            is_moving_for_news = (
+                active_ratio >= NEWS_MIN_VOLUME_RATIO or abs(active_chg) >= NEWS_MIN_PRICE_MOVE
+            )
+            is_spike = (
+                active_ratio >= VOLUME_SPIKE_MULTIPLIER or abs(active_chg) >= PRICE_MOVE_PERCENT
+            )
+
+            market[symbol] = {
+                "exchange": exchange_name,
+                "pair": pair,
+                "open_time": candle_time,
+                "price": l_close,
+                "change_pct": active_chg,
+                "vol_usdt": active_vol,
+                "vol_ratio": active_ratio,
+                "is_moving": is_moving_for_news,
+                "is_spike": is_spike,
+            }
+            print(
+                f"[{exchange_name}] {symbol}: {fmt_price(l_close)} | "
+                f"5m: {active_chg:+.2f}% | Vol: ${active_vol:,.0f} ({active_ratio:.2f}x) | "
+                f"Moving={is_moving_for_news} Spike={is_spike}"
+            )
+        except Exception as e:
+            print(f"Market parse error ({pair}):", e)
+    return market
+
+
+# ==========================================
+# 4. جلب الأخبار (Google News + RSS + تلغرام)
+# ==========================================
+
+def check_google_news(cutoff_time, seen_set, active_symbols):
+    alerts = []
+    for symbol in active_symbols:
+        cfg = COINS[symbol]
         query_terms = " OR ".join(f'"{q}"' for q in cfg["queries"])
         q = urllib.parse.quote(f"({query_terms}) crypto")
         url = f"https://news.google.com/rss/search?q={q}&hl=en-US&gl=US&ceid=US:en"
         try:
             xml_data = fetch_url(url)
             root = ET.fromstring(xml_data)
-            for item in root.findall(".//item")[:8]:
+            for item in root.findall(".//item")[:6]:
                 title = (item.findtext("title") or "").strip()
                 link = (item.findtext("link") or "").strip()
                 pub_raw = (item.findtext("pubDate") or "").strip()
@@ -210,8 +302,9 @@ def check_google_news(cutoff_time, seen_set):
     return alerts
 
 
-def check_rss(cutoff_time, seen_set):
+def check_rss(cutoff_time, seen_set, active_symbols):
     alerts = []
+    active_set = set(active_symbols)
     for source_name, url in RSS_FEEDS.items():
         try:
             xml_data = fetch_url(url)
@@ -233,7 +326,7 @@ def check_rss(cutoff_time, seen_set):
                     except Exception:
                         pass
                 full_text = f"{title} {desc}"
-                coins = match_coins(full_text)
+                coins = [c for c in match_coins(full_text) if c in active_set]
                 if not coins:
                     continue
                 alerts.append({
@@ -249,8 +342,9 @@ def check_rss(cutoff_time, seen_set):
     return alerts
 
 
-def check_telegram_channels(cutoff_time, seen_set):
+def check_telegram_channels(cutoff_time, seen_set, active_symbols):
     alerts = []
+    active_set = set(active_symbols)
     for channel in TELEGRAM_CHANNELS:
         try:
             page = fetch_url(f"https://t.me/s/{channel}")
@@ -279,7 +373,7 @@ def check_telegram_channels(cutoff_time, seen_set):
                     continue
                 raw_text = re.sub(r"<br\s*/?>", "\n", text_m.group(1))
                 clean_text = html.unescape(re.sub(r"<[^>]+>", "", raw_text)).strip()
-                coins = match_coins(clean_text)
+                coins = [c for c in match_coins(clean_text) if c in active_set]
                 if not coins:
                     continue
                 alerts.append({
@@ -296,145 +390,98 @@ def check_telegram_channels(cutoff_time, seen_set):
 
 
 # ==========================================
-# 4. مراقبة الفوليوم والسعر (Binance Spot / Futures + MEXC)
-# ==========================================
-
-def fetch_klines(pair):
-    sources = [
-        ("Binance", f"https://data-api.binance.vision/api/v3/klines?symbol={pair}&interval=5m&limit=13"),
-        ("Binance Futures", f"https://fapi.binance.com/fapi/v1/klines?symbol={pair}&interval=5m&limit=13"),
-        ("MEXC", f"https://api.mexc.com/api/v3/klines?symbol={pair}&interval=5m&limit=13"),
-    ]
-    for exchange_name, url in sources:
-        try:
-            data = json.loads(fetch_url(url))
-            if isinstance(data, list) and len(data) >= 5:
-                return exchange_name, data
-        except Exception:
-            continue
-    return None, None
-
-
-def check_market_activity(seen_set):
-    spike_messages = []
-    summary_lines = []
-
-    for symbol, cfg in COINS.items():
-        pair = cfg["pair"]
-        exchange_name, klines = fetch_klines(pair)
-        if not klines:
-            print(f"Market data unavailable for {pair}")
-            continue
-
-        try:
-            closed = klines[-2]
-            prev_candles = klines[:-2]
-
-            open_time = closed[0]
-            open_p = float(closed[1])
-            close_p = float(closed[4])
-            vol_usdt = float(closed[7])
-            avg_vol = sum(float(k[7]) for k in prev_candles) / len(prev_candles)
-
-            change_pct = ((close_p - open_p) / open_p * 100) if open_p > 0 else 0.0
-            vol_ratio = (vol_usdt / avg_vol) if avg_vol > 0 else 0.0
-
-            live_price = float(klines[-1][4])
-            arrow = "🟢" if change_pct >= 0 else "🔴"
-            summary_lines.append(f"{arrow} <b>{symbol}</b>: <code>${live_price:.5f}</code> ({change_pct:+.2f}%)")
-
-            spike_id = f"spike_{pair}_{open_time}"
-            if spike_id not in seen_set and (
-                vol_ratio >= VOLUME_SPIKE_MULTIPLIER or abs(change_pct) >= PRICE_MOVE_PERCENT
-            ):
-                direction = "صعود قوي 📈" if change_pct >= 0 else "هبوط قوي 📉"
-                msg = (
-                    f"🔥 <b>تنبيه حركة / فوليوم فـ {exchange_name}</b>\n"
-                    f"🪙 العملة: <b>#{symbol}</b> ({pair})\n"
-                    f"💵 السعر الحالي: <code>${live_price:.5f}</code>\n"
-                    f"⚡ التغيّر (5 دقايق): <b>{change_pct:+.2f}%</b> ({direction})\n"
-                    f"📊 الفوليوم: <b>${vol_usdt:,.0f}</b> (<b>{vol_ratio:.1f}x</b> المعدل)"
-                )
-                spike_messages.append((spike_id, msg))
-        except Exception as e:
-            print(f"Market parse error ({pair}):", e)
-
-    return spike_messages, summary_lines
-
-
-# ==========================================
 # 5. التشغيل الرئيسي
 # ==========================================
 
 def main():
     history = load_history()
     seen_set = set(history)
-
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=NEWS_MAX_AGE_HOURS)
 
+    # 1) نجيبو حالة الفوليوم والسعر للعملات الـ 7
+    market = fetch_market_data()
     sent_anything = False
 
-    # 1) فحص الفوليوم وحركة السعر
-    spikes, summary_lines = check_market_activity(seen_set)
-    for spike_id, msg in spikes:
+    # 2) نصيفطو تنبيه فوري لأي عملة فيها انفجار فوليوم أو حركة سعر قوية
+    for symbol, m in market.items():
+        if not m["is_spike"]:
+            continue
+        spike_id = f"spike_{m['pair']}_{m['open_time']}"
+        if spike_id in seen_set:
+            continue
+        direction = "صعود قوي 📈" if m["change_pct"] >= 0 else "هبوط قوي 📉"
+        msg = (
+            f"🔥 <b>تحرّك فوليوم فـ {m['exchange']}</b>\n"
+            f"🪙 العملة: <b>#{symbol}</b> ({m['pair']})\n"
+            f"💵 السعر: <code>{fmt_price(m['price'])}</code>\n"
+            f"⚡ التغيّر (5 دقايق): <b>{m['change_pct']:+.2f}%</b> ({direction})\n"
+            f"📊 الفوليوم: <b>${m['vol_usdt']:,.0f}</b> (<b>{m['vol_ratio']:.1f}x</b> المعدل)"
+        )
         if send_telegram(msg):
             history.append(spike_id)
             seen_set.add(spike_id)
             sent_anything = True
 
-    # 2) فحص الأخبار (Google News + RSS + قنوات تلغرام)
-    raw_alerts = (
-        check_google_news(cutoff, seen_set)
-        + check_rss(cutoff, seen_set)
-        + check_telegram_channels(cutoff, seen_set)
-    )
+    # 3) نحددو العملات اللي مسموح تجيب أخبارهم (إما غير اللي تحرك فيهم الفوليوم أو الكل)
+    if ONLY_NEWS_WITH_VOLUME:
+        active_symbols = [s for s, m in market.items() if m["is_moving"]]
+    else:
+        active_symbols = list(COINS.keys())
 
-    priority = {"event": 0, "big": 1, "normal": 2}
-    raw_alerts.sort(key=lambda x: priority.get(x["type"], 2))
-
-    sent_news_count = 0
-    for alert in raw_alerts:
-        if sent_news_count >= MAX_NEWS_PER_RUN:
-            break
-        if alert["id"] in seen_set:
-            continue
-
-        if alert["type"] == "event":
-            badge = "📅 <b>حدث قريب / مرتقب</b>"
-        elif alert["type"] == "big":
-            badge = "🚨 <b>خبر كبير</b>"
-        else:
-            badge = "📰 <b>خبر جديد</b>"
-
-        tags = " ".join(f"#{c}" for c in alert["coins"])
-        safe_text = html.escape(alert["text"])
-        safe_source = html.escape(alert["source"])
-
-        msg = (
-            f"{badge}\n"
-            f"🪙 العملات: {tags}\n"
-            f"📡 المصدر: {safe_source}\n\n"
-            f"{safe_text}\n\n"
-            f"🔗 <a href=\"{alert['link']}\">قراءة التفاصيل</a>"
+    # 4) نجيبو الأخبار ونلصقو مع كل خبر حالة السعر والفوليوم ديالو
+    if active_symbols:
+        raw_alerts = (
+            check_google_news(cutoff, seen_set, active_symbols)
+            + check_rss(cutoff, seen_set, active_symbols)
+            + check_telegram_channels(cutoff, seen_set, active_symbols)
         )
+        priority = {"event": 0, "big": 1, "normal": 2}
+        raw_alerts.sort(key=lambda x: priority.get(x["type"], 2))
 
-        if send_telegram(msg):
-            history.append(alert["id"])
-            seen_set.add(alert["id"])
-            sent_news_count += 1
-            sent_anything = True
+        sent_news_count = 0
+        for alert in raw_alerts:
+            if sent_news_count >= MAX_NEWS_PER_RUN:
+                break
+            if alert["id"] in seen_set:
+                continue
 
-    # 3) إرسال ملخص الأسعار كل 5 دقايق إيلا كانت الميزة مفعّلة
-    if SEND_PRICE_SUMMARY_ALWAYS and not sent_anything and summary_lines:
-        summary_msg = "📊 <b>تحديث الأسعار (كل 5 دقايق):</b>\n\n" + "\n".join(summary_lines)
-        send_telegram(summary_msg)
-        sent_anything = True
+            if alert["type"] == "event":
+                badge = "📅 <b>حدث قريب + حركة فوليوم</b>"
+            elif alert["type"] == "big":
+                badge = "🚨 <b>خبر كبير + حركة فوليوم</b>"
+            else:
+                badge = "📰 <b>خبر مع تحرّك فوليوم</b>"
+
+            tags = " ".join(f"#{c}" for c in alert["coins"])
+            market_lines = []
+            for c in alert["coins"]:
+                if c in market:
+                    m = market[c]
+                    market_lines.append(
+                        f"📊 {c}: <code>{fmt_price(m['price'])}</code> | "
+                        f"{m['change_pct']:+.2f}% | فوليوم <b>{m['vol_ratio']:.1f}x</b> (${m['vol_usdt']:,.0f})"
+                    )
+            market_block = ("\n" + "\n".join(market_lines)) if market_lines else ""
+
+            msg = (
+                f"{badge}\n"
+                f"🪙 العملات: {tags}\n"
+                f"📡 المصدر: {html.escape(alert['source'])}"
+                f"{market_block}\n\n"
+                f"{html.escape(alert['text'])}\n\n"
+                f"🔗 <a href=\"{alert['link']}\">قراءة التفاصيل</a>"
+            )
+            if send_telegram(msg):
+                history.append(alert["id"])
+                seen_set.add(alert["id"])
+                sent_news_count += 1
+                sent_anything = True
 
     save_history(history)
 
     if not sent_anything:
-        print("Done: No new news or volume spikes this run.")
+        print("Done: No volume movement or qualifying news this run.")
 
 
 if __name__ == "__main__":
