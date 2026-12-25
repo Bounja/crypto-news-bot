@@ -1,6 +1,7 @@
 import html
 import json
 import os
+import re
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -20,6 +21,16 @@ COINS = {
     "RLC": '"iExec" OR "RLC token" OR "RLC crypto"',
     "NIL": '"Nillion" OR "NIL token" OR "NIL crypto"',
     "ROSE": '"Oasis Network" OR "ROSE token" OR "ROSE crypto"',
+}
+
+# قنوات Telegram العمومية الرسمية (تُقرأ عبر t.me/s/<channel>)
+TELEGRAM_CHANNELS = {
+    "BINANCE": "binance_announcements",
+    "PHA": "phalanetwork",
+    "FHE": "mindnetwork_announcements",
+    "RLC": "iexec_rlc_official",
+    "NIL": "nillionnetwork",
+    "ROSE": "oasisprotocolcommunity",
 }
 
 IMPORTANT_KEYWORDS = [
@@ -57,7 +68,7 @@ def load_state():
 
 
 def save_state(state):
-    state["sent_news"] = state["sent_news"][-250:]
+    state["sent_news"] = state["sent_news"][-350:]
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
@@ -105,7 +116,54 @@ def fetch_news(sent_links):
                     pass
 
             if is_important(title):
-                alerts.append({"coin": coin, "title": title, "link": link})
+                alerts.append({"coin": coin, "source": "News", "title": title, "link": link})
+                sent_links.append(link)
+
+    return alerts
+
+
+def fetch_telegram_channels(sent_links):
+    alerts = []
+    headers = {"User-Agent": "Mozilla/5.0"}
+    coin_tokens = ["pha", "phala", "fhe", "mind network", "rlc", "iexec", "nil", "nillion", "rose", "oasis"]
+
+    for tag, channel in TELEGRAM_CHANNELS.items():
+        url = f"https://t.me/s/{channel}"
+        try:
+            resp = requests.get(url, headers=headers, timeout=15)
+            resp.raise_for_status()
+            html_text = resp.text
+        except Exception as e:
+            print(f"Error fetching Telegram channel {channel}: {e}")
+            continue
+
+        posts = re.findall(
+            r'data-post="([^"]+)"[\s\S]*?<div class="tgme_widget_message_text[^"]*"[^>]*>([\s\S]*?)</div>',
+            html_text,
+        )
+
+        for post_id, raw_msg in posts[-8:]:
+            link = f"https://t.me/{post_id}"
+            if link in sent_links:
+                continue
+
+            clean_text = re.sub(r"<br\s*/?>", " ", raw_msg)
+            clean_text = re.sub(r"<[^>]+>", " ", clean_text)
+            clean_text = html.unescape(clean_text)
+            clean_text = re.sub(r"\s+", " ", clean_text).strip()
+
+            if not clean_text:
+                continue
+
+            lower_msg = clean_text.lower()
+            if tag == "BINANCE":
+                relevant = any(tok in lower_msg for tok in coin_tokens) and is_important(clean_text)
+            else:
+                relevant = is_important(clean_text)
+
+            if relevant:
+                snippet = clean_text[:180] + ("..." if len(clean_text) > 180 else "")
+                alerts.append({"coin": tag, "source": "TG", "title": snippet, "link": link})
                 sent_links.append(link)
 
     return alerts
@@ -187,6 +245,8 @@ def send_telegram(text):
 def main():
     state = load_state()
     news_alerts = fetch_news(state["sent_news"])
+    tg_alerts = fetch_telegram_channels(state["sent_news"])
+    all_alerts = tg_alerts + news_alerts
     spikes, summary = check_volume_radar(state["last_spike"])
 
     parts = []
@@ -194,12 +254,12 @@ def main():
     if spikes:
         parts.append("⚡ <b>انفجار سيولة / حركة مفاجئة (Binance 15m):</b>\n" + "\n\n".join(spikes))
 
-    if news_alerts:
-        lines = ["🚨 <b>خبر عاجل مهم:</b>"]
-        for n in news_alerts[:8]:
+    if all_alerts:
+        lines = ["🚨 <b>خبر عاجل مهم (Telegram + News):</b>"]
+        for n in all_alerts[:10]:
             safe_title = html.escape(n["title"])
             safe_link = html.escape(n["link"], quote=True)
-            lines.append(f'• <b>[{n["coin"]}]</b> <a href="{safe_link}">{safe_title}</a>')
+            lines.append(f'• <b>[{n["coin"]}/{n["source"]}]</b> <a href="{safe_link}">{safe_title}</a>')
         parts.append("\n".join(lines))
 
     if IS_MANUAL_TEST:
